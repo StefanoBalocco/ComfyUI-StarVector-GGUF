@@ -115,6 +115,11 @@ class SVGTokenizer:
 
     def __init__(self, tokenizer, eos_token_id):
         self.tokenizer, self.eos_token_id = tokenizer, eos_token_id
+        vocab_size = tokenizer.get_vocab_size(with_added_tokens=True)
+        self.banned_ids = [
+            tid for tid in range(vocab_size)
+            if any(w in tokenizer.decode([tid], skip_special_tokens=True).lower() for w in ("image", "xlink", "base64"))
+        ]
 
     def encode(self, text):
         return self.tokenizer.encode(text, add_special_tokens=False).ids
@@ -146,11 +151,11 @@ def load_local_tokenizer(embedded_assets, vocab_size):
 
 # Transformers' sampling settings of the StarVector quickstart.
 TOP_K = 50
-REPETITION_PENALTY = 3.1
+REPETITION_PENALTY = 1.15
 LENGTH_PENALTY = -1.0
 # Loop guard: a trailing window of tokens that already occurred this many times.
 LOOP_WINDOW = 64
-LOOP_REPEATS = 3
+LOOP_REPEATS = 8
 
 
 def _repeating(tokens):
@@ -173,8 +178,10 @@ def _penalize(scores, seen):
     return torch.where(seen, penalized, scores)
 
 
-def _warp(scores, temperature, top_p, keep):
+def _warp(scores, temperature, top_p, keep, banned=None):
     """Transformers' temperature, top-k and top-p warpers, in that order."""
+    if banned is not None and banned.numel() > 0:
+        scores = scores.index_fill(-1, banned, float('-inf'))
     if temperature != 1.0:
         scores = scores / temperature
     threshold = torch.topk(scores, max(TOP_K, keep))[0][..., -1:]
@@ -191,13 +198,13 @@ def _ends(tokens, stop_ids, eos_id):
     return tokens[-1] == eos_id or tokens[-len(stop_ids):] == stop_ids
 
 
-def _sample(decoder, embeddings, max_new_tokens, temperature, top_p, stop_ids, eos_id, loop_guard, on_step):
+def _sample(decoder, embeddings, max_new_tokens, temperature, top_p, stop_ids, eos_id, loop_guard, on_step, banned):
     """Transformers' multinomial sampling of one sequence."""
     decoding, logits = decoder.prefill(embeddings, 1, embeddings.shape[1] + max_new_tokens)
     seen = torch.zeros(logits.shape[-1], dtype=torch.bool, device=logits.device)
     tokens = []
     for step in range(max_new_tokens):
-        scores = _warp(_penalize(logits.float(), seen), temperature, top_p, 1)
+        scores = _warp(_penalize(logits.float(), seen), temperature, top_p, 1, banned=banned)
         token = torch.multinomial(scores.softmax(-1), 1)[:, 0]
         seen[token] = True
         tokens.append(int(token))
@@ -211,7 +218,7 @@ def _sample(decoder, embeddings, max_new_tokens, temperature, top_p, stop_ids, e
     return tokens, 'token_limit'
 
 
-def _beam_sample(decoder, embeddings, max_new_tokens, temperature, top_p, beams, stop_ids, eos_id, loop_guard, on_step):
+def _beam_sample(decoder, embeddings, max_new_tokens, temperature, top_p, beams, stop_ids, eos_id, loop_guard, on_step, banned):
     """Transformers' beam sampling with early_stopping=True for one prompt.
 
     Each step samples 2 * beams continuations without replacement from all
@@ -227,7 +234,7 @@ def _beam_sample(decoder, embeddings, max_new_tokens, temperature, top_p, beams,
     finished = []
     improvable = True
     for step in range(max_new_tokens):
-        log_probs = _warp(_penalize(torch.log_softmax(logits.float(), -1), seen), temperature, top_p, 2)
+        log_probs = _warp(_penalize(torch.log_softmax(logits.float(), -1), seen), temperature, top_p, 2, banned=banned)
         scores = (log_probs + torch.tensor(running_scores, device=device)[:, None]).view(1, -1)
         probs = scores.softmax(-1)
         # Transformers would fail when fewer than `keep` continuations remain
@@ -286,8 +293,9 @@ def generate_tokens(decoder, tokenizer, prefix, max_new_tokens=4096,
         raise ValueError("num_beams must be an integer between 1 and 8")
 
     device = prefix.device
-    prompt_ids = tokenizer.encode("<svg")
+    prompt_ids = tokenizer.encode('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 384"><g><path')
     stop_ids = tokenizer.encode("</svg>")
+    banned = torch.tensor(tokenizer.banned_ids, dtype=torch.long, device=device)
     if not prompt_ids or not stop_ids:
         raise ValueError("Tokenizer cannot encode SVG control tokens")
 
@@ -314,9 +322,9 @@ def generate_tokens(decoder, tokenizer, prefix, max_new_tokens=4096,
     with torch.inference_mode(), torch.random.fork_rng(devices=cuda_devices):
         torch.manual_seed(int(seed))
         if num_beams == 1:
-            generated, reason = _sample(decoder, embeddings, max_new_tokens, float(temperature), float(top_p), stop_ids, tokenizer.eos_token_id, loop_guard, on_step)
+            generated, reason = _sample(decoder, embeddings, max_new_tokens, float(temperature), float(top_p), stop_ids, tokenizer.eos_token_id, loop_guard, on_step, banned)
         else:
-            generated, reason = _beam_sample(decoder, embeddings, max_new_tokens, float(temperature), float(top_p), num_beams, stop_ids, tokenizer.eos_token_id, loop_guard, on_step)
+            generated, reason = _beam_sample(decoder, embeddings, max_new_tokens, float(temperature), float(top_p), num_beams, stop_ids, tokenizer.eos_token_id, loop_guard, on_step, banned)
 
     # The image prefix has no text tokens: restore the textual '<svg' prompt.
     svg = tokenizer.decode(prompt_ids + generated)
